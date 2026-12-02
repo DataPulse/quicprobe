@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,6 +80,21 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
+// localCurves restricts the key exchange groups of the next local QUIC
+// server; nil leaves the TLS library's defaults. localLeaf, when set, is
+// the certificate it serves.
+var (
+	localCurves []tls.CurveID
+	localLeaf   *tls.Certificate
+)
+
+func localCert(t *testing.T) tls.Certificate {
+	if localLeaf != nil {
+		return *localLeaf
+	}
+	return selfSignedCert(t)
+}
+
 // startLocalQUIC runs a real quic-go server on 127.0.0.1 offering the
 // given ALPNs and returns its address and port.
 func startLocalQUIC(t *testing.T, nextProtos []string) (netip.Addr, int) {
@@ -84,7 +103,7 @@ func startLocalQUIC(t *testing.T, nextProtos []string) (netip.Addr, int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tlsConf := &tls.Config{Certificates: []tls.Certificate{selfSignedCert(t)}, NextProtos: nextProtos}
+	tlsConf := &tls.Config{Certificates: []tls.Certificate{localCert(t)}, NextProtos: nextProtos, CurvePreferences: localCurves}
 	ln, err := quic.Listen(udpConn, tlsConf, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -748,5 +767,91 @@ func TestBinary_BadFlagStillExitsZero(t *testing.T) {
 	}
 	if _, statErr := os.Stat(bin); statErr != nil {
 		t.Fatalf("binary vanished: %v", statErr)
+	}
+}
+
+// A completed handshake reports the group agreed on and the leaf served.
+// The TLS library's default server prefers the X25519MLKEM768 hybrid.
+func TestProbe_ReportsKeyExchangeAndLeaf(t *testing.T) {
+	cert := selfSignedCert(t)
+	localLeaf = &cert
+	t.Cleanup(func() { localLeaf, localCurves = nil, nil })
+	want := sha256.Sum256(cert.Certificate[0])
+
+	ip, port := startLocalQUIC(t, []string{"h3"})
+	r := probe(options{Host: "localhost", IP: ip, Port: port, Timeout: 5 * time.Second})
+	if !r.Supported || r.KeyExchange != "X25519MLKEM768" {
+		t.Fatalf("default server: key_exchange = %q, supported = %v (%+v)", r.KeyExchange, r.Supported, r)
+	}
+	if r.CertKey != "ECDSA P-256" || r.CertFingerprint != hex.EncodeToString(want[:]) {
+		t.Errorf("leaf = %q %q, want ECDSA P-256 %x", r.CertKey, r.CertFingerprint, want)
+	}
+
+	localCurves = []tls.CurveID{tls.X25519}
+	ip, port = startLocalQUIC(t, []string{"h3"})
+	r = probe(options{Host: "localhost", IP: ip, Port: port, Timeout: 5 * time.Second})
+	if !r.Supported || r.KeyExchange != "x25519" {
+		t.Errorf("classical server: key_exchange = %q, supported = %v", r.KeyExchange, r.Supported)
+	}
+}
+
+// A handshake that did not complete says nothing about keys, and the
+// fields stay out of the JSON.
+func TestProbe_NoCryptoFieldsOnFailure(t *testing.T) {
+	ip, port := startLocalQUIC(t, []string{"not-h3"})
+	r := probe(options{Host: "localhost", IP: ip, Port: port, Timeout: 5 * time.Second})
+	if r.Supported || r.KeyExchange != "" || r.CertKey != "" || r.CertFingerprint != "" {
+		t.Fatalf("rejected handshake carries crypto fields: %+v", r)
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"key_exchange", "cert_key", "cert_fingerprint_sha256"} {
+		if strings.Contains(string(b), key) {
+			t.Errorf("failure JSON contains %q: %s", key, b)
+		}
+	}
+}
+
+func TestGroupName(t *testing.T) {
+	cases := map[tls.CurveID]string{
+		0: "", tls.X25519: "x25519", tls.CurveP256: "secp256r1", tls.CurveP384: "secp384r1", tls.CurveP521: "secp521r1",
+		tls.X25519MLKEM768: "X25519MLKEM768", tls.SecP256r1MLKEM768: "SecP256r1MLKEM768",
+		tls.SecP384r1MLKEM1024: "SecP384r1MLKEM1024", tls.MLKEM1024: "MLKEM1024", 0x6399: "0x6399",
+	}
+	for id, want := range cases {
+		if got := groupName(id); got != want {
+			t.Errorf("groupName(%d) = %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestKeyDescription(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		cert *x509.Certificate
+		want string
+	}{
+		{&x509.Certificate{PublicKey: &rsaKey.PublicKey}, "RSA 2048"},
+		{&x509.Certificate{PublicKey: edPub}, "Ed25519"},
+		{&x509.Certificate{PublicKey: &ec.PublicKey}, "ECDSA P-384"},
+		{&x509.Certificate{PublicKeyAlgorithm: x509.DSA}, "DSA"},
+	}
+	for _, c := range cases {
+		if got := keyDescription(c.cert); got != c.want {
+			t.Errorf("keyDescription = %q, want %q", got, c.want)
+		}
 	}
 }

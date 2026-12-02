@@ -2,8 +2,10 @@
 //
 // Attempts a QUIC handshake to hostname:port (default 443) with ALPN "h3"
 // and reports whether the server supports QUIC, which ALPN was negotiated,
-// TLS version, and server address. Outputs JSON to stdout; exit code is
-// always 0.
+// TLS version, server address, the key exchange group agreed on
+// ("key_exchange", by IANA name) and the leaf certificate's key and SHA-256
+// fingerprint ("cert_key", "cert_fingerprint_sha256"). Outputs JSON to
+// stdout; exit code is always 0.
 //
 // Usage: quicprobe [-4|-6] [-ip addr] [-p port] [-t seconds] [-altsvc] <hostname> [timeout_seconds]
 //
@@ -38,7 +40,13 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -101,6 +109,12 @@ type result struct {
 	TLSAlertCode int           `json:"tls_alert_code,omitempty"`
 	AltSvc       *altSvcResult `json:"alt_svc,omitempty"`
 	Error        string        `json:"error,omitempty"`
+	// KeyExchange is the group the handshake agreed on, by IANA name;
+	// CertKey and CertFingerprint describe the leaf certificate served.
+	// All three are set only for a completed handshake.
+	KeyExchange     string `json:"key_exchange,omitempty"`
+	CertKey         string `json:"cert_key,omitempty"`
+	CertFingerprint string `json:"cert_fingerprint_sha256,omitempty"`
 }
 
 // altSvcResult is the outcome of the optional TLS-over-TCP Alt-Svc check.
@@ -280,7 +294,52 @@ func dialQUIC(ctx context.Context, opts options, target netip.Addr) result {
 	base.ALPN = state.NegotiatedProtocol
 	base.TLSVersion = formatTLSVersion(state.Version)
 	base.ServerAddr = conn.RemoteAddr().String()
+	base.KeyExchange = groupName(state.CurveID)
+	if len(state.PeerCertificates) > 0 {
+		leaf := state.PeerCertificates[0]
+		sum := sha256.Sum256(leaf.Raw)
+		base.CertKey, base.CertFingerprint = keyDescription(leaf), hex.EncodeToString(sum[:])
+	}
 	return base
+}
+
+// groupNames are the IANA "TLS Supported Groups" names of the key exchange
+// groups the TLS library can negotiate.
+var groupNames = map[tls.CurveID]string{
+	tls.CurveP256:          "secp256r1",
+	tls.CurveP384:          "secp384r1",
+	tls.CurveP521:          "secp521r1",
+	tls.X25519:             "x25519",
+	tls.X25519MLKEM768:     "X25519MLKEM768",
+	tls.SecP256r1MLKEM768:  "SecP256r1MLKEM768",
+	tls.SecP384r1MLKEM1024: "SecP384r1MLKEM1024",
+	tls.MLKEM1024:          "MLKEM1024",
+}
+
+// groupName names a key exchange group; zero (none recorded) is "".
+func groupName(id tls.CurveID) string {
+	if id == 0 {
+		return ""
+	}
+	if n, ok := groupNames[id]; ok {
+		return n
+	}
+	return fmt.Sprintf("0x%04x", uint16(id))
+}
+
+// keyDescription names a certificate's public key: "RSA 2048", "ECDSA
+// P-256", "Ed25519", or the algorithm's name for any other.
+func keyDescription(c *x509.Certificate) string {
+	switch k := c.PublicKey.(type) {
+	case *rsa.PublicKey:
+		return fmt.Sprintf("RSA %d", k.N.BitLen())
+	case *ecdsa.PublicKey:
+		return "ECDSA " + k.Curve.Params().Name
+	case ed25519.PublicKey:
+		return "Ed25519"
+	default:
+		return c.PublicKeyAlgorithm.String()
+	}
 }
 
 // classifyError maps a quic.Dial error to a reason. For TLS rejections it
